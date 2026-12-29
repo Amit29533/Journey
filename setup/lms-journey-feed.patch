@@ -1,0 +1,157 @@
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 1d9f85c..4ed6464 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -49,6 +49,10 @@ The renderer supports escaped fenced code, pipe tables, and an allowlisted same-
+ 
+ Practice records are keyed by ECOD user identity and activity version/module in the existing instance-bound store. The browser loads that account's state before the engine runs; it never imports the old shared localStorage progress. Saves use optimistic versions, validate the viewer identity, and show failures/retry or reload controls. This prevents stale tabs or an account switch from overwriting another learner's state. XP and badges are self-reported practice data, not evidence of assessment performance or the scores shown in Training Dashboard. SQLite and Netlify Blobs persist the same records.
+ 
++## Journey feed
++
++With `JOURNEY_SERVICE_KEY` (32+ characters) set, `GET /api/integration/journey` and `GET /api/integration/journey/:candidate_id` give the Journey site read-only course progress and quiz percentages. The key travels in the `x-journey-key` header. Lesson content, quiz questions, answer keys and emails are never included. Without the key both routes answer 404.
++
+ ## Persistence and reassessment
+ 
+ The initial deployment model is **one persistent Node 24 service with SQLite on a durable volume**. WAL, unique enrollment indexes and `BEGIN IMMEDIATE` transactions protect assignments, progress, practice results and audit writes. Audit failure rolls back the local business change. The database is outside the public directory.
+diff --git a/src/app.mjs b/src/app.mjs
+index 5e23ad5..5ff6f6c 100644
+--- a/src/app.mjs
++++ b/src/app.mjs
+@@ -2,6 +2,7 @@ import { randomUUID, createHash } from "node:crypto";
+ import { registerInteractiveRoutes } from "./interactive.mjs";
+ import { HttpError } from "./integrations/eod.mjs";
+ import { requireInvitation, registerTrainingRoutes, trainingProgress } from "./domain/training.mjs";
++import { registerJourneyRoutes } from "./domain/journey.mjs";
+ import {
+   validateCourse,
+   courseFields,
+@@ -689,6 +690,7 @@ export function createApp({ store, eod, sessions }) {
+   );
+   registerTrainingRoutes({ route, store, eod, summary });
+   registerInteractiveRoutes({ route, store, identity, fail });
++  registerJourneyRoutes({ route, store, fail });
+   // ECOD forwards the current administrator's token only to this bounded API.
+   for (const assignmentRoute of ["/integration/training/assign", "/admin/training/assign"]) route("POST", assignmentRoute, "admin", async ({ auth, body }) => {
+     const result = await appRequest({ method: "POST", path: "/admin/assign", headers: { cookie: sessions.issue(auth.token).split(";")[0] }, body });
+@@ -723,7 +725,7 @@ export function createApp({ store, eod, sessions }) {
+         requireInvitation(store, me);
+         auth = { token, user: me.user };
+       }
+-      const result = await matched.handler({ auth, token, body, params });
++      const result = await matched.handler({ auth, token, body, params, headers });
+       const { _cookie, ...response } = result;
+       return {
+         status: 200,
+diff --git a/src/domain/journey.mjs b/src/domain/journey.mjs
+new file mode 100644
+index 0000000..4cf779e
+--- /dev/null
++++ b/src/domain/journey.mjs
+@@ -0,0 +1,66 @@
++import { createHash, timingSafeEqual } from "node:crypto";
++import { courseSummary, learningProgress } from "./learning.mjs";
++import { trainingProgress } from "./training.mjs";
++
++/**
++ * Read-only feed for the Journey site (one page per person across ATS, ECOD
++ * and the LMS). Server to server: the caller sends JOURNEY_SERVICE_KEY in the
++ * `x-journey-key` header. Without a key of 32+ characters the routes answer
++ * 404. Lesson text, quiz questions, answer keys and emails are never included.
++ */
++const digest = (value) => createHash("sha256").update(String(value)).digest();
++
++export function registerJourneyRoutes({ route, store, fail }) {
++  const check = (headers = {}) => {
++    const expected = process.env.JOURNEY_SERVICE_KEY;
++    if (!expected || expected.length < 32) fail(404, "This page or action was not found.");
++    const given = headers["x-journey-key"] || "";
++    if (!given || !timingSafeEqual(digest(given), digest(expected)))
++      fail(401, "This feed needs a valid service key.");
++  };
++  const lastActivity = (row) => {
++    const times = [
++      ...Object.values(row.progress || {}).map((p) => p?.completed_at),
++      ...Object.values(row.quiz_attempts || {}).map((q) => q?.submitted_at),
++    ].filter(Boolean).sort();
++    return times.at(-1) || null;
++  };
++  const courseOf = (course) => {
++    const { id, title, summary, role_id, level, competency_ids, module_count, lesson_count, duration_minutes } = courseSummary(course);
++    return { id, title, summary, role_id, level, competency_ids, module_count, lesson_count, duration_minutes };
++  };
++  const requestOf = (row) => {
++    const request = store.get("requests", row.id);
++    return request ? { status: request.status, created_at: request.created_at || null } : null;
++  };
++
++  route("GET", "/integration/journey", "public", async ({ headers }) => {
++    check(headers);
++    const people = {};
++    for (const row of store.list("enrollments")) {
++      const progress = learningProgress(row);
++      (people[row.candidate_id] ||= []).push({
++        course_id: row.course_id, title: row.course_snapshot.title, competency_ids: row.course_snapshot.competency_ids || [],
++        completed: progress.completed, total: progress.total, percent: progress.percent,
++        completed_at: row.completed_at || null, started_at: row.created_at || null, last_activity_at: lastActivity(row),
++        retest: requestOf(row),
++      });
++    }
++    return { generated_at: new Date().toISOString(), people };
++  });
++
++  route("GET", "/integration/journey/:candidate_id", "public", async ({ headers, params }) => {
++    check(headers);
++    const invitation = store.list("invitations").find((i) => i.candidate_id === params.candidate_id);
++    return {
++      generated_at: new Date().toISOString(),
++      access: !invitation ? "not_invited" : invitation.status !== "active" ? "revoked" : invitation.first_access_at ? "active" : "invited",
++      enrollments: store.list("enrollments", { candidate_id: params.candidate_id }).map((row) => ({
++        id: row.id, course: courseOf(row.course_snapshot), started_at: row.created_at || null,
++        completed_at: row.completed_at || null, last_activity_at: lastActivity(row),
++        training: trainingProgress(row), retest: requestOf(row),
++      })),
++      catalogue: store.list("courses").filter((c) => c.status === "published").map(courseOf),
++    };
++  });
++}
+diff --git a/tests/journey-feed.test.mjs b/tests/journey-feed.test.mjs
+new file mode 100644
+index 0000000..d9942dc
+--- /dev/null
++++ b/tests/journey-feed.test.mjs
+@@ -0,0 +1,35 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { tokens, world } from "./helpers.mjs";
++
++const KEY = "k".repeat(48);
++const headers = { "x-journey-key": KEY };
++
++test("journey feed: key required, progress shared, lesson content and quiz keys withheld", async (t) => {
++  const old = process.env.JOURNEY_SERVICE_KEY;
++  t.after(() => { if (old === undefined) delete process.env.JOURNEY_SERVICE_KEY; else process.env.JOURNEY_SERVICE_KEY = old; });
++  const w = world(t);
++  const enrolled = await w.enroll(await w.makeCourse());
++  await w.call("candidate", "POST", `/enrollments/${enrolled.id}/complete`, { lesson_id: "reading" });
++  await w.call("candidate", "POST", `/enrollments/${enrolled.id}/quiz`, { lesson_id: "practice", answers: { "q-one": "b" } });
++  const get = (path, h = {}) => w.app({ method: "GET", path, headers: h });
++
++  delete process.env.JOURNEY_SERVICE_KEY;
++  assert.equal((await get("/integration/journey", headers)).status, 404);
++  process.env.JOURNEY_SERVICE_KEY = KEY;
++  assert.equal((await get("/integration/journey")).status, 401);
++  assert.equal((await get("/integration/journey", { authorization: `Bearer ${tokens.admin}` })).status, 401);
++
++  const list = await get("/integration/journey", headers);
++  assert.equal(list.status, 200);
++  assert.equal(list.body.people["candidate-one"][0].percent, 50);
++  assert.ok(list.body.people["candidate-one"][0].last_activity_at);
++
++  const one = await get("/integration/journey/candidate-one", headers);
++  assert.equal(one.body.access, "active", "the learner has already opened the course");
++  assert.equal(one.body.enrollments[0].training.lessons[1].first_percent, 0);
++  assert.deepEqual(one.body.enrollments[0].course.competency_ids, ["governance"]);
++  assert.equal(one.body.catalogue.length, 1);
++  assert.doesNotMatch(JSON.stringify([list.body, one.body]), /correct_option|explanation|named owner|@example|curriculum/);
++  assert.equal((await get("/integration/journey/nobody", headers)).body.access, "not_invited");
++});

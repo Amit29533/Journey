@@ -1,0 +1,259 @@
+diff --git a/docs/API.md b/docs/API.md
+index aba9f5b..9f667ad 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -52,6 +52,14 @@ Base: `/api` · Auth: `Authorization: Bearer <token>` (from `POST /api/auth/logi
+ | GET    | /admin/assessments            | rows carry `retention` too (the Evidence column), and this listing is one of the opportunistic sweep points |
+ | GET    | /admin/audit                  | audit trail (`?entity=&action=&actor_id=&entity_id=&limit=&offset=`) |
+ 
++## Journey feed (server to server)
++Closed (401) unless `JOURNEY_SERVICE_KEY` (32+ characters) is set. The caller sends it as `x-journey-key`; portal sessions are refused. Read only: nothing is written, expired or swept.
++
++| Method | Path | Notes |
++| ------ | ---- | ----- |
++| GET | /integration/journey/people | every candidate with account email, stage and test summaries |
++| GET | /integration/journey/people/:id | one candidate with finalized reports in the **candidate** projection; the integrity verdict is under `staff`. No answers, rubrics, comments or assessor identity |
++
+ ## Assessor (own assignments only — everything else is 404)
+ | Method | Path                              | Notes                                    |
+ | ------ | --------------------------------- | ---------------------------------------- |
+diff --git a/src/api/handlers/journey.mjs b/src/api/handlers/journey.mjs
+new file mode 100644
+index 0000000..7f1c47d
+--- /dev/null
++++ b/src/api/handlers/journey.mjs
+@@ -0,0 +1,100 @@
++import { createHash, timingSafeEqual } from 'node:crypto';
++import { ok, notFound } from '../helpers.mjs';
++import { reportForCandidate } from '../projections.mjs';
++import { paperFacts } from '../assessment-service.mjs';
++import { integrityRisk } from '../../core/integrity-risk.mjs';
++
++/**
++ * Read-only feed for the Journey site (one page per person across ATS, ECOD
++ * and the LMS). Server to server: the caller proves itself with
++ * `JOURNEY_SERVICE_KEY`, sent in the `x-journey-key` header.
++ *
++ *  - The router enforces the key (`roles: 'service'`), before any handler runs.
++ *  - Off by default: until a key of 32+ characters is configured, every caller
++ *    gets the same 401 as a signed-out visitor.
++ *  - GET only, and nothing here writes: unlike the portal listings it does not
++ *    expire exams or start a retention sweep.
++ *  - Reports go through the CANDIDATE projection, so answers, rubrics,
++ *    assessor identity and assessor comments never leave ECOD. The integrity
++ *    verdict is under `staff`, which the Journey site shows to staff only.
++ */
++const digest = (value) => createHash('sha256').update(String(value)).digest();
++const DONE = ['scored', 'validated'];
++
++export function hasJourneyKey(headers = {}, expected = process.env.JOURNEY_SERVICE_KEY) {
++  if (!expected || expected.length < 32) return false;
++  const given = headers['x-journey-key'] || headers['X-Journey-Key'] || '';
++  return Boolean(given) && timingSafeEqual(digest(given), digest(expected));
++}
++
++const norm = (email) => String(email || '').trim().toLowerCase();
++/** The one active portal login of a candidate, or null when it is missing or ambiguous. */
++const accountOf = (users, id) => {
++  const mine = users.filter((u) => u.role === 'candidate' && u.active !== false && u.candidate_id === id);
++  return mine.length === 1 ? mine[0] : null;
++};
++const person = (c, users, roleName) => {
++  const account = accountOf(users, c.id);
++  return {
++    id: c.id, name: c.name, email: norm(account?.email || c.email),
++    has_account: Boolean(account), stage: c.stage || 'intake',
++    target_role: roleName[c.target_role_id] || '', created_at: c.created_at || null,
++  };
++};
++const testRow = (a, roleName) => ({
++  id: a.id, role_id: a.role_id, role_name: roleName[a.role_id] || a.role_name || 'Assessment', status: a.status,
++  created_at: a.created_at || null, scheduled_at: a.scheduled_at || null, started_at: a.started_at || null,
++  submitted_at: a.submitted_at || null, scored_at: a.scored_at || null,
++  overall_pct: DONE.includes(a.status) ? a.overall_pct ?? null : null,
++  readiness_key: DONE.includes(a.status) ? a.readiness_key || null : null,
++  readiness_label: DONE.includes(a.status) ? a.readiness_label || null : null,
++});
++const names = (roles) => Object.fromEntries(roles.map((r) => [r.id, r.name]));
++const oldestFirst = (a, b) => String(a.created_at).localeCompare(String(b.created_at));
++
++export function journeyHandlers(route) {
++  route('GET', '/integration/journey/people', 'service', async ({ store }) => {
++    const [candidates, users, roles, assessments] = await Promise.all([
++      store.list('candidates'), store.list('users'), store.list('roles'),
++      store.list('assessments', {}, { detached: false }),
++    ]);
++    const roleName = names(roles);
++    const byCandidate = new Map();
++    for (const a of assessments) {
++      if (a.status === 'cancelled') continue;
++      byCandidate.set(a.candidate_id, [...(byCandidate.get(a.candidate_id) || []), a]);
++    }
++    return ok({
++      generated_at: new Date().toISOString(),
++      people: candidates.filter((c) => !c.deleting).map((c) => ({
++        ...person(c, users, roleName),
++        tests: (byCandidate.get(c.id) || []).sort(oldestFirst).map((a) => testRow(a, roleName)),
++      })),
++    });
++  });
++
++  route('GET', '/integration/journey/people/:id', 'service', async ({ store, params }) => {
++    const candidate = await store.get('candidates', params.id);
++    if (!candidate || candidate.deleting) return notFound('Candidate not found.');
++    const [users, roles, listed] = await Promise.all([
++      store.list('users'), store.list('roles'),
++      store.list('assessments', { candidate_id: candidate.id }, { detached: false }),
++    ]);
++    const roleName = names(roles);
++    const rows = listed.filter((a) => a.status !== 'cancelled').sort(oldestFirst);
++    const facts = await paperFacts(store, rows);
++    const tests = await Promise.all(rows.map(async (a, i) => {
++      const full = DONE.includes(a.status) ? await store.get('assessments', a.id) : null;
++      const config = full?.snapshot_json?.framework?.config || {};
++      return {
++        ...testRow(a, roleName),
++        question_count: facts[i].question_count,
++        report: full?.report_json ? reportForCandidate(full.report_json, full) : null,
++        bands: (config.readiness_bands || []).map((b) => ({ key: b.key, label: b.label, min: b.min })),
++        level_thresholds: config.level_thresholds || [],
++        staff: { integrity: integrityRisk(a.quiz_state) },
++      };
++    }));
++    return ok({ generated_at: new Date().toISOString(), person: person(candidate, users, roleName), tests });
++  });
++}
+diff --git a/src/api/router.mjs b/src/api/router.mjs
+index bcd4c5a..5d4fa00 100644
+--- a/src/api/router.mjs
++++ b/src/api/router.mjs
+@@ -6,15 +6,17 @@ import { candidateHandlers } from './handlers/candidate.mjs';
+ import { metaHandlers } from './handlers/meta.mjs';
+ import { bookingHandlers } from './handlers/bookings.mjs';
+ import { trainingHandlers } from './handlers/training.mjs';
++import { journeyHandlers, hasJourneyKey } from './handlers/journey.mjs';
+ 
+ /** Route tables, kept in handler modules and registered here in order. */
+ const HANDLER_MODULES = [
+-  authHandlers, adminHandlers, assessorHandlers, candidateHandlers, metaHandlers, bookingHandlers, trainingHandlers,
++  authHandlers, adminHandlers, assessorHandlers, candidateHandlers, metaHandlers, bookingHandlers, trainingHandlers, journeyHandlers,
+ ];
+ 
+ /**
+  * Tiny router: route(method, pattern, roles, handler).
+- * roles=null means any authenticated user; a pattern like /admin/candidates/:id
++ * roles=null means any authenticated user, 'service' a server holding the
++ * Journey service key (never a portal session); a pattern like /admin/candidates/:id
+  * is compiled once and cached. Guards are enforced here, not in handlers.
+  */
+ export function registerRoutes() {
+@@ -47,7 +49,9 @@ export async function dispatch(routes, ctx) {
+     if (r.method !== ctx.method) continue;
+     const m = ctx.path.match(r.regex);
+     if (!m) continue;
+-    if (r.roles !== 'public') {
++    if (r.roles === 'service') {
++      if (!hasJourneyKey(ctx.headers)) return unauthorized();
++    } else if (r.roles !== 'public') {
+       if (!ctx.auth) return unauthorized();
+       if (r.roles && !r.roles.includes(ctx.auth.user.role)) return forbidden();
+     }
+diff --git a/tests/journey-feed.test.mjs b/tests/journey-feed.test.mjs
+new file mode 100644
+index 0000000..f6b7f31
+--- /dev/null
++++ b/tests/journey-feed.test.mjs
+@@ -0,0 +1,59 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { makeWorld } from './helpers/world.mjs';
++
++const KEY = 'k'.repeat(48);
++const withKey = (t, value) => {
++  const old = process.env.JOURNEY_SERVICE_KEY;
++  if (value === undefined) delete process.env.JOURNEY_SERVICE_KEY; else process.env.JOURNEY_SERVICE_KEY = value;
++  t.after(() => { if (old === undefined) delete process.env.JOURNEY_SERVICE_KEY; else process.env.JOURNEY_SERVICE_KEY = old; });
++};
++const headers = { 'x-journey-key': KEY };
++
++test('journey feed: closed without a strong key, refused with a wrong one, and a portal session is not a key', async (t) => {
++  const w = await makeWorld({ t, mcq: 1, open: 0 });
++  const get = (h, token) => w.call('GET', '/integration/journey/people', { headers: h, token });
++  withKey(t, undefined);
++  assert.equal((await get(headers)).status, 401);
++  process.env.JOURNEY_SERVICE_KEY = 'short';
++  assert.equal((await get({ 'x-journey-key': 'short' })).status, 401, 'a weak key keeps the feed off');
++  process.env.JOURNEY_SERVICE_KEY = KEY;
++  assert.equal((await get({})).status, 401);
++  assert.equal((await get({ 'x-journey-key': 'x'.repeat(48) })).status, 401);
++  assert.equal((await get({}, w.tok)).status, 401, 'an administrator session does not open the feed');
++  assert.equal((await get(headers)).status, 200);
++  assert.equal((await w.call('GET', '/integration/journey/people/nobody', { headers })).status, 404);
++});
++
++test('journey feed: scores and gaps are shared; answers, rubrics, comments and assessors are not; nothing is written', async (t) => {
++  withKey(t, KEY);
++  const w = await makeWorld({ t });
++  const assessor = await w.assessorUser('feed.assessor');
++  const c = await w.candidateUser('feed.candidate', { name: 'Feed Candidate' });
++  await w.assign(c.assessmentId, assessor.user.id);
++
++  const before = await w.call('GET', `/integration/journey/people/${c.cand.id}`, { headers });
++  assert.equal(before.body.tests[0].status, 'assigned');
++  assert.equal(before.body.tests[0].report, null);
++  assert.equal(before.body.tests[0].overall_pct, null);
++
++  await w.walkAndSubmit(c.token, c.assessmentId);
++  await w.scoreAndFinalize(assessor.token, c.assessmentId, { score: 2, comment: 'PRIVATE-COMMENT' });
++  const auditBefore = (await w.store.list('audit_log')).length;
++  const { status, body } = await w.call('GET', `/integration/journey/people/${c.cand.id}`, { headers });
++  assert.equal(status, 200);
++  assert.equal(body.person.has_account, true);
++  const [paper] = body.tests;
++  assert.equal(paper.status, 'scored');
++  assert.equal(typeof paper.overall_pct, 'number');
++  assert.equal(paper.report.competencies.length, 2);
++  assert.ok(paper.bands.length >= 2 && paper.bands.every((b) => typeof b.min === 'number'));
++  assert.ok(paper.staff.integrity.level);
++  assert.doesNotMatch(JSON.stringify(body), /PRIVATE-COMMENT|rubric|correct_option|password|transcript|feed\.assessor|breakdown/i);
++  assert.equal((await w.store.list('audit_log')).length, auditBefore, 'reading the feed writes nothing');
++
++  const list = await w.call('GET', '/integration/journey/people', { headers });
++  const row = list.body.people.find((p) => p.id === c.cand.id);
++  assert.equal(row.tests[0].overall_pct, paper.overall_pct);
++  assert.doesNotMatch(JSON.stringify(list.body), /PRIVATE-COMMENT|password|feed\.assessor/i);
++});
+diff --git a/tests/pov-rbac.test.mjs b/tests/pov-rbac.test.mjs
+index ad2f86f..4d0fc10 100644
+--- a/tests/pov-rbac.test.mjs
++++ b/tests/pov-rbac.test.mjs
+@@ -17,6 +17,8 @@ const ROUTES = registerRoutes();
+ const PUBLIC = ['POST /auth/login', 'POST /auth/recover', 'GET /meta/bootstrap', 'GET /health',
+   'POST /public/test-bookings/lookup', 'POST /public/test-bookings'];
+ const ANY_SIGNED_IN = ['POST /auth/logout', 'POST /auth/password', 'GET /auth/me', 'GET /auth/security', 'POST /auth/mfa/setup', 'POST /auth/mfa/enable', 'POST /auth/mfa/disable'];
++// Server-to-server reads guarded by JOURNEY_SERVICE_KEY; pinned by journey-feed.test.mjs.
++const SERVICE = ['GET /integration/journey/people', 'GET /integration/journey/people/:id'];
+ const sig = (r) => `${r.method} ${r.pattern}`;
+ const concrete = (pattern) => pattern.replace(/:[a-z_]+/g, 'rec_doesnotexist0000');
+ 
+@@ -30,9 +32,11 @@ test('policy: every route\'s guard follows its prefix, and the open routes are e
+     else if (r.pattern.startsWith('/assessor/')) assert.deepEqual(r.roles, ['assessor'], sig(r));
+     else if (r.pattern.startsWith('/candidate/')) assert.deepEqual(r.roles, ['candidate'], sig(r));
+     else if (r.roles === 'public') assert.ok(PUBLIC.includes(sig(r)), `${sig(r)} is public: expected one of ${PUBLIC}`);
++    else if (r.roles === 'service') assert.ok(SERVICE.includes(sig(r)), `${sig(r)} is not an expected service route`);
+     else assert.ok(r.roles === null && ANY_SIGNED_IN.includes(sig(r)), `${sig(r)} has an unexpected guard ${JSON.stringify(r.roles)}`);
+   }
+   assert.deepEqual(ROUTES.filter((r) => r.roles === 'public').map(sig).sort(), [...PUBLIC].sort());
++  assert.deepEqual(ROUTES.filter((r) => r.roles === 'service').map(sig).sort(), [...SERVICE].sort());
+   assert.deepEqual(ROUTES.filter((r) => r.roles === null).map(sig).sort(), [...ANY_SIGNED_IN].sort());
+ });
+ 
+@@ -50,7 +54,7 @@ test('matrix: signed-out callers get 401 and wrong roles get 403 on every guarde
+ 
+   let checked = 0;
+   for (const r of ROUTES) {
+-    if (r.roles === 'public' || sig(r) === 'POST /auth/logout') continue;
++    if (r.roles === 'public' || r.roles === 'service' || sig(r) === 'POST /auth/logout') continue;
+     const path = concrete(r.pattern);
+     const anon = await w.call(r.method, path, { body: {} });
+     assert.equal(anon.status, 401, `${sig(r)} signed out -> ${anon.status}`);
